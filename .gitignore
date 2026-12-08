@@ -1,0 +1,24 @@
+# Binaries
+/sysdiag
+/sysdiag.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+
+# Test & coverage
+*.test
+*.out
+coverage.html
+
+# Output reports
+sysdiag-report.*
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
