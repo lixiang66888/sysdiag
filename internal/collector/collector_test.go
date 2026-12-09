@@ -211,3 +211,43 @@ func TestTailFileBoundedLargeFile(t *testing.T) {
 		t.Fatalf("unexpected tail range: first=%q last=%q", lines[0], lines[9])
 	}
 }
+
+func TestV02FiltersAndCertExpiry(t *testing.T) {
+	// 1. Virtual DF mount filter drops overlay/shm/kubelet tmpfs while keeping real disks.
+	dfRaw := strings.Join([]string{
+		"Filesystem Type Size Used Avail Use% Mounted on",
+		"/dev/mapper/centos-root xfs 95G 10G 85G 11% /",
+		"overlay overlay 95G 10G 85G 11% /var/lib/docker/overlay2/abc/merged",
+		"shm tmpfs 64M 0 64M 0% /var/lib/docker/containers/abc/mounts/shm",
+	}, "\n")
+	dfFiltered := filterVirtualDFMounts(dfRaw)
+	if strings.Contains(dfFiltered, "overlay2") || strings.Contains(dfFiltered, "mounts/shm") {
+		t.Fatalf("virtual mounts should be filtered:\n%s", dfFiltered)
+	}
+	if !strings.Contains(dfFiltered, "/dev/mapper/centos-root") {
+		t.Fatalf("real root partition should be preserved:\n%s", dfFiltered)
+	}
+
+	// 2. Fake Running K8s pod detection (0/1 Ready or restarts >= 3).
+	podsOut := strings.Join([]string{
+		"NAMESPACE NAME READY STATUS RESTARTS AGE IP NODE",
+		"default web-ok 1/1 Running 0 2d 10.0.0.1 node1",
+		"default web-unready 0/1 Running 2 10m 10.0.0.2 node1",
+		"prod worker-flap 1/1 Running 7 1h 10.0.0.3 node1",
+		"kube-system job-done 0/1 Completed 0 1d 10.0.0.4 node1",
+	}, "\n")
+	filteredPods, refs := filterAbnormalPods(podsOut, false)
+	if len(refs) != 2 {
+		t.Fatalf("expected 2 abnormal pods (0/1 Running + restarts=7), got %d: %+v", len(refs), refs)
+	}
+	if strings.Contains(filteredPods, "web-ok") || strings.Contains(filteredPods, "job-done") {
+		t.Fatalf("healthy/completed pods should be excluded:\n%s", filteredPods)
+	}
+
+	// 3. Docker pause sandbox filtering.
+	psOut := "111\tk8s_POD_coredns\tregistry/pause:3.6\tUp 5d\t\n222\tapp-web\tmyapp:1\tUp 5d\t80/tcp"
+	psFiltered, pauseCnt := filterPauseContainers(psOut)
+	if pauseCnt != 1 || strings.Contains(psFiltered, "k8s_POD_coredns") || !strings.Contains(psFiltered, "app-web") {
+		t.Fatalf("pause filter failed: cnt=%d out=%q", pauseCnt, psFiltered)
+	}
+}

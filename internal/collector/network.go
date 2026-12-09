@@ -10,7 +10,7 @@ import (
 	"github.com/lixiang66888/sysdiag/internal/model"
 )
 
-// NetworkCollector gathers strictly read-only network interface, routing, DNS, socket, and firewall state.
+// NetworkCollector gathers strictly read-only network interface, routing, DNS, socket, outbound DB/TCP, conntrack, and firewall state.
 type NetworkCollector struct{}
 
 func (NetworkCollector) Name() string { return "network" }
@@ -52,12 +52,41 @@ func (NetworkCollector) Collect(ctx context.Context, cfg *Config) model.Section 
 		items = append(items, ssListen)
 	}
 
-	// 5. Read-only firewall state (only run commands that exist).
+	// 5. Active & problematic TCP connections + Unix sockets (feeds Database Connection Detection & CLOSE_WAIT/SYN-SENT checks).
+	if _, err := cfg.Runner.LookPath("ss"); err == nil {
+		ssTCP := runCommandItem(ctx, cfg.Runner, "TCP Connections (ss -tnp)", "ss", "-tnp", "state", "established", "state", "syn-sent", "state", "close-wait", "state", "time-wait")
+		if ssTCP.Status == model.StatusError {
+			// Fallback for older ss versions that don't accept multiple state filters.
+			ssTCP = runCommandItem(ctx, cfg.Runner, "TCP Connections (ss -tnp)", "ss", "-tnp")
+		}
+		if ssTCP.Status == model.StatusOK || ssTCP.Status == model.StatusPartial {
+			out, trunc := headLines(ssTCP.Output, 200)
+			ssTCP.Output = out
+			ssTCP.Truncated = ssTCP.Truncated || trunc
+		}
+		items = append(items, ssTCP)
+
+		ssUnix := runCommandItem(ctx, cfg.Runner, "Unix Domain Sockets (ss -xnp)", "ss", "-xnp")
+		if ssUnix.Status == model.StatusOK || ssUnix.Status == model.StatusPartial {
+			ssUnix.Output = filterRelevantUnixSockets(ssUnix.Output)
+		}
+		items = append(items, ssUnix)
+	}
+
+	// 6. Netfilter conntrack & TCP listen queue overflow blind-spot check.
+	items = append(items, collectConntrackAndTCPDrops(cfg))
+
+	// 7. Read-only firewall state (normalize "not running" as StatusOK rather than an error).
 	if _, err := cfg.Runner.LookPath("ufw"); err == nil {
 		items = append(items, runCommandItem(ctx, cfg.Runner, "UFW Firewall Status", "ufw", "status"))
 	}
 	if _, err := cfg.Runner.LookPath("firewall-cmd"); err == nil {
-		items = append(items, runCommandItem(ctx, cfg.Runner, "Firewalld State", "firewall-cmd", "--state"))
+		fw := runCommandItem(ctx, cfg.Runner, "Firewalld State", "firewall-cmd", "--state")
+		if strings.Contains(strings.ToLower(fw.Output), "not running") {
+			fw.Status = model.StatusOK
+			fw.Error = ""
+		}
+		items = append(items, fw)
 	}
 	if _, err := cfg.Runner.LookPath("nft"); err == nil {
 		nft := runCommandItem(ctx, cfg.Runner, "nftables Ruleset (Summary)", "nft", "list", "tables")
@@ -65,6 +94,35 @@ func (NetworkCollector) Collect(ctx context.Context, cfg *Config) model.Section 
 	}
 
 	return finalizeSection("network", start, items)
+}
+
+func filterRelevantUnixSockets(raw string) string {
+	keywords := []string{
+		"mysql", "mariadb", "pgsql", "postgres", "redis", "valkey",
+		"mongo", "docker.sock", "containerd.sock", "crio.sock", "dockershim",
+		"pgbouncer", "proxysql", "php-fpm",
+	}
+	lines := splitLines(raw)
+	if len(lines) == 0 {
+		return ""
+	}
+	var out []string
+	for _, line := range lines {
+		low := strings.ToLower(line)
+		for _, kw := range keywords {
+			if strings.Contains(low, kw) {
+				out = append(out, line)
+				break
+			}
+		}
+		if len(out) >= 60 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return "no database/runtime unix sockets matched"
+	}
+	return strings.Join(out, "\n")
 }
 
 func collectGoNetInterfaces() model.Item {

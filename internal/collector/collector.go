@@ -31,15 +31,17 @@ var DefaultModules = []string{
 
 // Config configures collector execution and allows dependency injection in tests.
 type Config struct {
-	Runner       runner.Runner
-	MaxBytes     int
-	LogLines     int
-	LogPaths     []string
-	LogFilter    string
-	SystemdUnits []string
-	K8sNamespace string
-	Concurrency  int
-	HTTPClient   *http.Client
+	Runner          runner.Runner
+	MaxBytes        int
+	LogLines        int
+	LogPaths        []string
+	LogFilter       string
+	SystemdUnits    []string
+	K8sNamespace    string
+	CertPaths       []string
+	SkipDockerStats bool
+	Concurrency     int
+	HTTPClient      *http.Client
 
 	ReadFile func(path string, maxBytes int) (string, bool, error)
 	TailFile func(path string, maxLines int, maxBytes int) (string, bool, error)

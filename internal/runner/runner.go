@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -89,6 +90,8 @@ func (e *ExecRunner) Run(ctx context.Context, name string, args ...string) Resul
 	cmd := exec.CommandContext(runCtx, path, args...)
 	// Ensure no interactive prompt can hang waiting on stdin.
 	cmd.Stdin = nil
+	// Force C locale so table headers & messages are consistent across localized Linux hosts.
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 
 	stdoutBuf := newLimitedBuffer(e.MaxBytes)
 	stderrBuf := newLimitedBuffer(e.MaxBytes / 2)

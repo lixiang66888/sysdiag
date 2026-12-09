@@ -122,3 +122,15 @@ func TestRedactorDisabled(t *testing.T) {
 		t.Fatalf("expected unchanged string when disabled, got %q", got)
 	}
 }
+
+func TestRedactorPreservesSystemdTemplateUnits(t *testing.T) {
+	r := New(DefaultOptions())
+	in := "getty@tty1.service loaded active running\nuser@0.slice active\ncontact=ops@example.com"
+	out := r.String(in)
+	if !strings.Contains(out, "getty@tty1.service") || !strings.Contains(out, "user@0.slice") {
+		t.Fatalf("systemd template unit was wrongly redacted:\n%s", out)
+	}
+	if strings.Contains(out, "ops@example.com") {
+		t.Fatalf("real email should still be redacted:\n%s", out)
+	}
+}

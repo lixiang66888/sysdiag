@@ -31,8 +31,10 @@ func (MiddlewareCollector) Collect(ctx context.Context, cfg *Config) model.Secti
 			"nginx", "haproxy", "envoy", "caddy",
 			"redis-server", "valkey-server", "memcached",
 			"mysqld", "mariadbd", "postgres", "mongod",
+			"pgbouncer", "proxysql", "maxscale",
 			"rabbitmq", "beam.smp", "kafka", "zookeeper",
 			"elasticsearch", "etcd", "consul", "nats-server", "clickhouse",
+			"podman", "k3s",
 		}
 		for _, line := range splitLines(psRes.Stdout) {
 			low := strings.ToLower(line)
@@ -119,7 +121,13 @@ func (MiddlewareCollector) Collect(ctx context.Context, cfg *Config) model.Secti
 		items = append(items, runCommandItem(ctx, cfg.Runner, "Etcd Endpoint Health", "etcdctl", "endpoint", "health"))
 	}
 
-	// 10. Elasticsearch local read-only health check if process detected.
+	// 10. Podman (if installed alongside or instead of Docker).
+	if _, err := cfg.Runner.LookPath("podman"); err == nil {
+		items = append(items, runCommandItem(ctx, cfg.Runner, "Podman Version", "podman", "--version"))
+		items = append(items, runCommandItem(ctx, cfg.Runner, "Podman Containers", "podman", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"))
+	}
+
+	// 11. Elasticsearch local read-only health check if process detected.
 	if strings.Contains(psLower, "elasticsearch") {
 		items = append(items, probeLocalHTTP(ctx, cfg.HTTPClient, "Elasticsearch Local Cluster Health", "http://127.0.0.1:9200/_cluster/health?pretty"))
 	}

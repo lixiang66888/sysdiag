@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lixiang66888/sysdiag/internal/ai"
+	"github.com/lixiang66888/sysdiag/internal/analyzer"
 	"github.com/lixiang66888/sysdiag/internal/collector"
 	"github.com/lixiang66888/sysdiag/internal/model"
 	"github.com/lixiang66888/sysdiag/internal/redact"
@@ -20,7 +22,14 @@ import (
 )
 
 // Version is overridden at build time via -ldflags "-X github.com/lixiang66888/sysdiag/internal/cli.Version=...".
-var Version = "0.1.0"
+var Version = "0.2.0"
+
+// Exit codes used when --exit-code is enabled (for cron / monitoring integration).
+const (
+	ExitHealthOK       = 0
+	ExitHealthWarn     = 10
+	ExitHealthCritical = 20
+)
 
 // Deps allows injecting I/O streams, environment lookup, HTTP client, and runner in tests.
 type Deps struct {
@@ -73,58 +82,76 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 		return 2
 	}
 
-	selectedModules, err := deps.Registry.ResolveModules(splitCSV(opts.Modules), splitCSV(opts.Exclude))
-	if err != nil {
-		fmt.Fprintf(deps.Stderr, "sysdiag: %v\n", err)
-		return 2
-	}
-
-	// Collect user error inputs (--error, --error-file, piped stdin).
+	// Collect any user-supplied error inputs (--error, --error-file, piped stdin).
 	errInputs, err := readErrorInputs(opts, deps.Stdin, deps.StdinIsPipe)
 	if err != nil {
 		fmt.Fprintf(deps.Stderr, "sysdiag: %v\n", err)
 		return 1
 	}
 
-	// Configure read-only runner and collectors.
-	cmdRunner := deps.Runner
-	if cmdRunner == nil {
-		cmdRunner = runner.NewExecRunner(opts.Timeout, opts.MaxBytes)
-	}
-	colCfg := &collector.Config{
-		Runner:       cmdRunner,
-		MaxBytes:     opts.MaxBytes,
-		LogLines:     opts.LogLines,
-		LogPaths:     opts.LogPaths,
-		LogFilter:    opts.LogFilter,
-		SystemdUnits: splitCSV(opts.Units),
-		K8sNamespace: opts.K8sNamespace,
-		Concurrency:  opts.Concurrency,
-	}
-	if deps.ConfigHook != nil {
-		deps.ConfigHook(colCfg)
+	var rep *model.Report
+	if strings.TrimSpace(opts.FromReport) != "" {
+		// Two-stage offline workflow: load previously collected JSON report without touching local host!
+		loaded, loadErr := loadReportJSON(opts.FromReport)
+		if loadErr != nil {
+			fmt.Fprintf(deps.Stderr, "sysdiag: load --from-report %q: %v\n", opts.FromReport, loadErr)
+			return 1
+		}
+		rep = loaded
+		if len(errInputs) > 0 {
+			rep.Errors = append(rep.Errors, errInputs...)
+		}
+	} else {
+		selectedModules, modErr := deps.Registry.ResolveModules(splitCSV(opts.Modules), splitCSV(opts.Exclude))
+		if modErr != nil {
+			fmt.Fprintf(deps.Stderr, "sysdiag: %v\n", modErr)
+			return 2
+		}
+
+		cmdRunner := deps.Runner
+		if cmdRunner == nil {
+			cmdRunner = runner.NewExecRunner(opts.Timeout, opts.MaxBytes)
+		}
+		colCfg := &collector.Config{
+			Runner:          cmdRunner,
+			MaxBytes:        opts.MaxBytes,
+			LogLines:        opts.LogLines,
+			LogPaths:        opts.LogPaths,
+			LogFilter:       opts.LogFilter,
+			SystemdUnits:    splitCSV(opts.Units),
+			K8sNamespace:    opts.K8sNamespace,
+			CertPaths:       opts.CertPaths,
+			SkipDockerStats: opts.SkipDockerStats,
+			Concurrency:     opts.Concurrency,
+		}
+		if deps.ConfigHook != nil {
+			deps.ConfigHook(colCfg)
+		}
+
+		sections := deps.Registry.CollectAll(ctx, selectedModules, colCfg)
+
+		hostName, _ := os.Hostname()
+		if hostName == "" {
+			hostName = "unknown"
+		}
+
+		rep = &model.Report{
+			Version:     Version,
+			GeneratedAt: time.Now().UTC(),
+			Host: model.HostInfo{
+				Hostname: hostName,
+				OS:       runtime.GOOS,
+				Arch:     runtime.GOARCH,
+				NumCPU:   runtime.NumCPU(),
+			},
+			Modules:  selectedModules,
+			Errors:   errInputs,
+			Sections: sections,
+		}
 	}
 
-	sections := deps.Registry.CollectAll(ctx, selectedModules, colCfg)
-
-	hostName, _ := os.Hostname()
-	if hostName == "" {
-		hostName = "unknown"
-	}
-
-	rep := &model.Report{
-		Version:     Version,
-		GeneratedAt: time.Now().UTC(),
-		Host: model.HostInfo{
-			Hostname: hostName,
-			OS:       runtime.GOOS,
-			Arch:     runtime.GOARCH,
-			NumCPU:   runtime.NumCPU(),
-		},
-		Modules:  selectedModules,
-		Errors:   errInputs,
-		Sections: sections,
-	}
+	// Run offline environment profiler, DB connection detector, and rule-based anomaly engine.
+	analyzer.Analyze(rep)
 
 	// Always run redaction BEFORE printing, writing to disk, or calling AI endpoints.
 	red := redact.New(redact.Options{
@@ -134,9 +161,14 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 	})
 	red.ApplyToReport(rep)
 
+	// In --only-on-issue mode (for cron / lightweight monitoring), stay silent when healthy and no user errors provided.
+	if opts.OnlyOnIssue && rep.Health.Status == model.SeverityOK && len(rep.Errors) == 0 {
+		return healthExitCode(opts.ExitCode, rep.Health.Status)
+	}
+
 	// Optional AI analysis (OpenAI-compatible or Azure OpenAI).
 	if opts.Analyze || opts.AIDryRun {
-		analyzer, aErr := ai.NewAnalyzer(ai.Config{
+		az, aErr := ai.NewAnalyzer(ai.Config{
 			Provider:        ai.Provider(opts.AIProvider),
 			APIKey:          opts.AIAPIKey,
 			BaseURL:         opts.AIBaseURL,
@@ -154,10 +186,10 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 			fmt.Fprintf(deps.Stderr, "sysdiag: AI configuration error: %v\n", aErr)
 			return 2
 		}
-		rep.AI = analyzer.Analyze(ctx, rep)
+		rep.AI = az.Analyze(ctx, rep)
 	}
 
-	rendered, err := report.Render(rep, format)
+	rendered, err := report.RenderWithOptions(rep, format, report.Options{Verbose: opts.Verbose})
 	if err != nil {
 		fmt.Fprintf(deps.Stderr, "sysdiag: render report: %v\n", err)
 		return 1
@@ -168,33 +200,66 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 			fmt.Fprintf(deps.Stderr, "sysdiag: write output file %q: %v\n", opts.OutputFile, err)
 			return 1
 		}
-		fmt.Fprintf(deps.Stderr, "sysdiag: report written to %s\n", opts.OutputFile)
+		fmt.Fprintf(deps.Stderr, "sysdiag: report written to %s (health=%s, critical=%d, warn=%d)\n",
+			opts.OutputFile, rep.Health.Status, rep.Health.CriticalCount, rep.Health.WarnCount)
 		// If AI ran and user wrote full report to a file, still echo concise AI analysis to stdout.
 		if rep.AI != nil && rep.AI.Content != "" && format != report.FormatJSON {
 			fmt.Fprintln(deps.Stdout, rep.AI.Content)
 		}
-		return 0
+		return healthExitCode(opts.ExitCode, rep.Health.Status)
 	}
 
 	_, _ = io.WriteString(deps.Stdout, rendered)
-	return 0
+	return healthExitCode(opts.ExitCode, rep.Health.Status)
+}
+
+func healthExitCode(enabled bool, status model.Severity) int {
+	if !enabled {
+		return 0
+	}
+	switch status {
+	case model.SeverityCritical:
+		return ExitHealthCritical
+	case model.SeverityWarn:
+		return ExitHealthWarn
+	default:
+		return ExitHealthOK
+	}
+}
+
+func loadReportJSON(path string) (*model.Report, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var rep model.Report
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return nil, fmt.Errorf("invalid JSON report: %w", err)
+	}
+	return &rep, nil
 }
 
 type cliOptions struct {
-	Modules      string
-	Exclude      string
-	Units        string
-	K8sNamespace string
-	LogPaths     stringSliceFlag
-	LogLines     int
-	LogFilter    string
+	Modules         string
+	Exclude         string
+	Units           string
+	K8sNamespace    string
+	LogPaths        stringSliceFlag
+	CertPaths       stringSliceFlag
+	LogLines        int
+	LogFilter       string
+	SkipDockerStats bool
 
 	ErrorInline string
 	ErrorFile   string
 	ErrorMax    int
 
-	Format     string
-	OutputFile string
+	FromReport  string
+	Format      string
+	OutputFile  string
+	Verbose     bool
+	ExitCode    bool
+	OnlyOnIssue bool
 
 	Redact      bool
 	RedactIP    bool
@@ -243,19 +308,25 @@ func parseFlags(args []string, stderr io.Writer, getenv func(string) string) (cl
 	fs.StringVar(&opts.Units, "units", "", "Comma-separated systemd unit names to inspect in detail")
 	fs.StringVar(&opts.K8sNamespace, "k8s-namespace", "", "Limit Kubernetes pod/event collection to a single namespace (default: all namespaces)")
 	fs.Var(&opts.LogPaths, "log-path", "Additional log file path or glob to inspect (repeatable or comma-separated)")
+	fs.Var(&opts.CertPaths, "cert-path", "Additional TLS/PKI certificate path or glob to check expiry (repeatable or comma-separated)")
 	fs.IntVar(&opts.LogLines, "log-lines", 100, "Maximum matching lines to retain per log source")
-	fs.StringVar(&opts.LogFilter, "log-filter", "", "Custom regular expression for filtering log lines (default matches common error/fatal/oom patterns)")
+	fs.StringVar(&opts.LogFilter, "log-filter", "", "Custom regular expression for filtering log lines")
+	fs.BoolVar(&opts.SkipDockerStats, "skip-docker-stats", false, "Skip docker stats sampling for ultra-fast (<1s) scheduled checks")
 
 	fs.StringVar(&opts.ErrorInline, "error", "", "Inline error message or stack trace to include in the diagnostic report")
 	fs.StringVar(&opts.ErrorFile, "error-file", "", "Path to a file containing error logs/stack trace")
 	fs.IntVar(&opts.ErrorMax, "error-max-bytes", 64*1024, "Maximum bytes to read from error-file or stdin pipe")
 
+	fs.StringVar(&opts.FromReport, "from-report", "", "Load a previously collected JSON report for offline two-stage re-rendering or AI analysis")
 	fs.StringVar(&opts.Format, "format", "markdown", "Output format: markdown, json, text")
 	fs.StringVar(&opts.OutputFile, "output", "", "Write report to file (mode 0600) instead of stdout")
+	fs.BoolVar(&opts.Verbose, "verbose", false, "Include all raw healthy and skipped checks (default: concise exception-driven report)")
+	fs.BoolVar(&opts.ExitCode, "exit-code", false, "Return health status exit code for cron/monitoring (0=OK, 10=WARN, 20=CRITICAL)")
+	fs.BoolVar(&opts.OnlyOnIssue, "only-on-issue", false, "Stay silent and skip writing --output when host health is OK (ideal for cron monitoring)")
 
 	fs.BoolVar(&opts.Redact, "redact", true, "Automatically redact passwords, tokens, keys, and credentials")
 	fs.BoolVar(&opts.RedactIP, "redact-ip", false, "Also redact non-loopback IPv4 addresses")
-	fs.BoolVar(&opts.RedactEmail, "redact-email", true, "Also redact email addresses")
+	fs.BoolVar(&opts.RedactEmail, "redact-email", true, "Also redact email addresses (excluding systemd template units)")
 
 	fs.DurationVar(&opts.Timeout, "timeout", 5*time.Second, "Per-command read-only execution timeout")
 	fs.IntVar(&opts.MaxBytes, "max-bytes", 64*1024, "Maximum output bytes captured per diagnostic item")
@@ -279,24 +350,27 @@ func parseFlags(args []string, stderr io.Writer, getenv func(string) string) (cl
 	fs.BoolVar(&showVersion, "version", false, "Print sysdiag version and exit")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, `sysdiag %s - Single-host read-only server diagnostics collector & AI analyzer (pure Go stdlib)
+		fmt.Fprintf(stderr, `sysdiag %s - Single-host read-only server diagnostics collector, profiler & AI analyzer (pure Go stdlib)
 
 Usage:
   sysdiag [flags]
   <error command> | sysdiag [flags]
 
 Examples:
-  # Collect all modules with automatic secret redaction
+  # Concise exception-driven report (environment profile at top, healthy checks hidden)
   sysdiag --output report.md
 
-  # Collect selected modules with an inline error and analyze via OpenAI-compatible API
-  sysdiag --modules system,network,docker --error "dial tcp 10.0.0.5:6379: i/o timeout" --analyze
+  # Full raw diagnostic report including healthy & skipped checks
+  sysdiag --verbose --output full-report.md
 
-  # Pipe error logs via stdin and analyze via Azure OpenAI
-  tail -n 100 /var/log/app.log | sysdiag --modules system,middleware,logs --analyze --ai-provider azure
+  # Air-gapped two-stage workflow:
+  #   1) On offline server (zero network, zero API key):
+  sysdiag --error-file crash.log --format json --output diag.json
+  #   2) On workstation with network access:
+  sysdiag --from-report diag.json --redact-ip --analyze --output analysis.md
 
-  # Read error from file and inspect redacted AI prompt without network calls
-  sysdiag --error-file crash.log --ai-dry-run
+  # Lightweight cron monitoring (silent when healthy; writes report & returns 10/20 on WARN/CRITICAL)
+  sysdiag --only-on-issue --exit-code --skip-docker-stats --output /var/log/sysdiag-alert.md
 
 Flags:
 `, Version)

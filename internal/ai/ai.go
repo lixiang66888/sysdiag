@@ -332,7 +332,26 @@ func buildUserPrompt(rep *model.Report, maxBytes int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Host: %s (%s/%s, %d CPUs)\n", rep.Host.Hostname, rep.Host.OS, rep.Host.Arch, rep.Host.NumCPU)
 	fmt.Fprintf(&b, "GeneratedAt: %s\n", rep.GeneratedAt.UTC().Format(time.RFC3339))
-	fmt.Fprintf(&b, "Modules: %s\n\n", strings.Join(rep.Modules, ", "))
+	if rep.Environment.OSPretty != "" {
+		fmt.Fprintf(&b, "OS: %s | Kernel: %s | Virt: %s\n", rep.Environment.OSPretty, rep.Environment.Kernel, rep.Environment.Virtualization)
+	}
+	if rep.Environment.MemorySummary != "" || rep.Environment.DiskSummary != "" {
+		fmt.Fprintf(&b, "Memory: %s | Disk: %s | Load: %s\n", rep.Environment.MemorySummary, rep.Environment.DiskSummary, rep.Environment.LoadAverage)
+	}
+	if rep.Environment.Containers != "" {
+		fmt.Fprintf(&b, "Containers: %s\n", rep.Environment.Containers)
+	}
+	if rep.Environment.Kubernetes != "" {
+		fmt.Fprintf(&b, "Kubernetes: %s\n", rep.Environment.Kubernetes)
+	}
+	if len(rep.Environment.Databases) > 0 {
+		b.WriteString("Detected Databases:\n")
+		for _, db := range rep.Environment.Databases {
+			fmt.Fprintf(&b, "- %s (%s) %s tls=%v estab=%d syn_sent=%d close_wait=%d procs=%s\n",
+				db.Type, db.Mode, db.Target, db.TLS, db.Established, db.SynSent, db.CloseWait, strings.Join(db.Processes, ","))
+		}
+	}
+	b.WriteString("\n")
 
 	// Always prioritize user-reported errors first so they are never truncated away.
 	if len(rep.Errors) > 0 {
@@ -342,39 +361,66 @@ func buildUserPrompt(rep *model.Report, maxBytes int) string {
 		}
 	}
 
-	b.WriteString("=== COLLECTED DIAGNOSTICS ===\n")
-	for _, sec := range rep.Sections {
-		fmt.Fprintf(&b, "\n## Module: %s (%s, %s)\n", sec.Name, sec.Status, sec.Summary)
-		for _, it := range sec.Items {
-			// Skip purely absent-binary items to save context tokens.
-			if it.Status == model.StatusSkipped && it.Output == "" {
-				continue
-			}
-			fmt.Fprintf(&b, "### %s [%s]\n", it.Title, it.Status)
-			if it.Command != "" {
-				fmt.Fprintf(&b, "cmd: %s\n", it.Command)
-			}
-			if it.SourcePath != "" {
-				fmt.Fprintf(&b, "file: %s\n", it.SourcePath)
-			}
-			if it.Error != "" {
-				fmt.Fprintf(&b, "note: %s\n", it.Error)
-			}
-			if strings.TrimSpace(it.Output) != "" {
-				out := strings.TrimSpace(it.Output)
-				if len(out) > 4096 {
-					out = out[:4096] + "\n...[item truncated for AI context]"
+	// Include local rule-based findings right after errors for high signal density.
+	if len(rep.Findings) > 0 {
+		b.WriteString("=== LOCAL RULE FINDINGS ===\n")
+		for _, f := range rep.Findings {
+			fmt.Fprintf(&b, "- [%s][%s] %s\n", f.Severity, f.Category, f.Title)
+			if f.Detail != "" {
+				d := f.Detail
+				if len(d) > 800 {
+					d = d[:800] + "..."
 				}
-				b.WriteString(out)
-				b.WriteString("\n")
-			}
-			if b.Len() >= maxBytes {
-				break
+				b.WriteString(d + "\n")
 			}
 		}
-		if b.Len() >= maxBytes {
-			break
+		b.WriteString("\n")
+	}
+
+	// Emit issue items first, then remaining healthy items within budget.
+	b.WriteString("=== COLLECTED DIAGNOSTICS ===\n")
+	writeItems := func(onlyIssues bool) {
+		for _, sec := range rep.Sections {
+			headerWritten := false
+			for _, it := range sec.Items {
+				if it.Status == model.StatusSkipped && it.Output == "" {
+					continue
+				}
+				isIssue := it.HasIssue || it.Status == model.StatusError
+				if onlyIssues != isIssue {
+					continue
+				}
+				if !headerWritten {
+					fmt.Fprintf(&b, "\n## Module: %s (%s, %s)\n", sec.Name, sec.Status, sec.Summary)
+					headerWritten = true
+				}
+				fmt.Fprintf(&b, "### %s [%s]\n", it.Title, it.Status)
+				if it.Command != "" {
+					fmt.Fprintf(&b, "cmd: %s\n", it.Command)
+				}
+				if it.SourcePath != "" {
+					fmt.Fprintf(&b, "file: %s\n", it.SourcePath)
+				}
+				if it.Error != "" {
+					fmt.Fprintf(&b, "note: %s\n", it.Error)
+				}
+				if strings.TrimSpace(it.Output) != "" {
+					out := strings.TrimSpace(it.Output)
+					if len(out) > 4096 {
+						out = out[:4096] + "\n...[item truncated for AI context]"
+					}
+					b.WriteString(out)
+					b.WriteString("\n")
+				}
+				if b.Len() >= maxBytes {
+					return
+				}
+			}
 		}
+	}
+	writeItems(true)
+	if b.Len() < maxBytes {
+		writeItems(false)
 	}
 
 	text := b.String()

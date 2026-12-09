@@ -162,3 +162,65 @@ func TestCLIVersionAndInvalidModule(t *testing.T) {
 		t.Fatalf("expected 2 for invalid module, got %d", code)
 	}
 }
+
+func TestCLIOfflineTwoStageFromReportAndCronFlags(t *testing.T) {
+	// Stage 1: offline server creates a JSON diagnostic bundle (no AI, no network).
+	bundlePath := filepath.Join(t.TempDir(), "offline-diag.json")
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{
+		"--modules", "system",
+		"--format", "json",
+		"--output", bundlePath,
+	}, Deps{
+		Stdin:  strings.NewReader(""),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Runner: stubRunner{},
+		Getenv: func(string) string { return "" },
+	})
+	if code != 0 {
+		t.Fatalf("stage 1 offline collection failed: code=%d stderr=%s", code, stderr.String())
+	}
+
+	// Stage 2: workstation loads --from-report and runs AI dry-run + concise markdown rendering.
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{
+		"--from-report", bundlePath,
+		"--ai-dry-run",
+		"--format", "markdown",
+	}, Deps{
+		Stdin:  strings.NewReader(""),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: func(string) string { return "" },
+	})
+	if code != 0 {
+		t.Fatalf("stage 2 --from-report failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "## Current Server Environment") || !strings.Contains(stdout.String(), "AI Dry-Run Prompt Preview") {
+		t.Fatalf("expected environment profile and AI preview in stage 2 output:\n%s", stdout.String())
+	}
+
+	// Cron mode: --only-on-issue + --exit-code on healthy host stays silent and returns 0.
+	cronOut := filepath.Join(t.TempDir(), "should-not-exist.md")
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{
+		"--from-report", bundlePath,
+		"--only-on-issue",
+		"--exit-code",
+		"--output", cronOut,
+	}, Deps{
+		Stdin:  strings.NewReader(""),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: func(string) string { return "" },
+	})
+	if code != ExitHealthOK {
+		t.Fatalf("expected ExitHealthOK (0), got %d", code)
+	}
+	if _, err := os.Stat(cronOut); !os.IsNotExist(err) {
+		t.Fatalf("expected --only-on-issue to skip writing file when host is healthy")
+	}
+}

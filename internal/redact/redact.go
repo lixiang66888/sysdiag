@@ -182,7 +182,10 @@ func buildRules(opts Options) []rule {
 		rules = append(rules, rule{
 			category: "email",
 			re:       regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`),
-			replace: func(string, []string) string {
+			replace: func(match string, _ []string) string {
+				if isNonEmailIdentifier(match) {
+					return match
+				}
 				return "[REDACTED_EMAIL]"
 			},
 		})
@@ -213,6 +216,23 @@ func isBenignPlaceholder(val string) bool {
 	switch lower {
 	case "true", "false", "null", "none", "nil", "yes", "no", "0", "1", "enabled", "disabled", "required", "optional":
 		return true
+	}
+	return false
+}
+
+// isNonEmailIdentifier prevents redacting systemd template units (e.g. getty@tty1.service)
+// or container/service tags that contain '@' and a dot suffix.
+func isNonEmailIdentifier(s string) bool {
+	lower := strings.ToLower(s)
+	unitSuffixes := []string{
+		".service", ".socket", ".target", ".timer",
+		".mount", ".automount", ".slice", ".scope",
+		".path", ".device", ".swap",
+	}
+	for _, suf := range unitSuffixes {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
 	}
 	return false
 }
@@ -255,6 +275,17 @@ func (r *Redactor) ApplyToReport(rep *model.Report) {
 
 	for i := range rep.Errors {
 		rep.Errors[i].Content = r.String(rep.Errors[i].Content)
+	}
+	for i := range rep.Findings {
+		rep.Findings[i].Title = r.String(rep.Findings[i].Title)
+		rep.Findings[i].Detail = r.String(rep.Findings[i].Detail)
+		rep.Findings[i].Suggestion = r.String(rep.Findings[i].Suggestion)
+	}
+	for i := range rep.Environment.PrimaryIPs {
+		rep.Environment.PrimaryIPs[i] = r.String(rep.Environment.PrimaryIPs[i])
+	}
+	for i := range rep.Environment.Databases {
+		rep.Environment.Databases[i].Target = r.String(rep.Environment.Databases[i].Target)
 	}
 	for i := range rep.Sections {
 		rep.Sections[i].Summary = r.String(rep.Sections[i].Summary)
