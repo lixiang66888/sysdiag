@@ -14,6 +14,44 @@
 - **默认自动脱敏**：覆盖 PEM 私钥、`Authorization`/`Cookie`、Bearer/JWT、URL/DSN 密码、OpenAI/GitHub/AWS/Slack/Azure 密钥、配置与 CLI 密码字段、邮箱（自动放行 `getty@tty1.service` 等 systemd 模板单元），可选 `--redact-ip`。
 - **支持 OpenAI 兼容 & Azure OpenAI**：内置纯 `net/http` 客户端，支持 `--ai-dry-run` 离线审计 Prompt。
 
+## 示例输出
+
+一条命令，几秒钟，环境画像 + 异常 + 证据 + 下一步检查命令，全部在纸面上：
+
+```markdown
+# sysdiag Diagnostic Report (`CRITICAL`)
+
+- **Version**: `0.2.0`
+- **Health**: `CRITICAL` (critical=2, warn=1, info=0)
+- **Redaction**: enabled
+
+## Current Server Environment
+
+| Dimension | Value |
+| --- | --- |
+| Host | `prod-server-01` (`linux/amd64`, `4` CPUs) |
+| OS | Ubuntu 24.04.5 LTS |
+| Virtualization | Cloud Hypervisor |
+| Memory | 7.8Gi total / 6.7Gi used / 1.2Gi avail |
+| Load | 0.19, 0.38, 0.18 (1m/5m/15m) |
+| Init / Services | systemd (running) |
+
+### Detected Database Connections
+
+| Type | Mode | Target | Socket States |
+| --- | --- | --- | --- |
+| PostgreSQL | `unix-socket` | `/run/postgresql/.s.PGSQL.5432` | estab=6 |
+
+## Findings & Anomalies
+
+- **[CRITICAL] [disk]** Disk partition critically full (100%, avail 0)
+  - Next check: `sudo du -xh --max-depth=2 / | sort -hr | head -n 20`
+- **[WARN] [memory]** Low available memory (14.8% free)
+  - Next check: `ps -eo pid,user,%mem,rss,comm --sort=-%mem | head -n 15`
+```
+
+正常不上纸面：没异常就不刷屏，有异常直接给证据和下一步命令。完整报告还包含各模块的原始证据（`free -h`、`df -hT`、systemd 失败单元、证书到期、盲区巡检等），默认自动脱敏。
+
 ## 编译安装
 
 ```bash
